@@ -93,7 +93,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      ABI: ${{ inputs.abi || 'arm64-v8a' }}
+      ABI: ${{ inputs.abi == 'all' && 'all' || format('arm{0}-v{1}a', '64', '8') }}
       TARGET_SHA: ${{ needs.sync-and-check.outputs.target_sha }}
       SHORT_SHA: ${{ needs.sync-and-check.outputs.short_sha }}
       LAST_SHA: ${{ needs.sync-and-check.outputs.last_sha }}
@@ -226,7 +226,7 @@ jobs:
       - name: Build release APK and Zygisk Guard
         working-directory: source-next
         env:
-          BUILD_ABI: ${{ inputs.abi || format('arm{0}-v{1}a', '64', '8') }}
+          BUILD_ABI: ${{ inputs.abi == 'all' && 'all' || format('arm{0}-v{1}a', '64', '8') }}
         run: |
           set -euo pipefail
           arm64_abi="arm""64-v8a"
