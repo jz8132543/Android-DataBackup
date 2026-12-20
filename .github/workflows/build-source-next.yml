@@ -1,0 +1,312 @@
+name: Build source-next
+
+on:
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Build even when source-next has not changed
+        type: boolean
+        required: false
+        default: true
+      abi:
+        description: Android ABI set to build
+        type: choice
+        required: true
+        options:
+          - arm64-v8a
+          - all
+        default: arm64-v8a
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-source-next
+  cancel-in-progress: false
+
+jobs:
+  sync-and-check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      target_sha: ${{ steps.check.outputs.target_sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      last_sha: ${{ steps.check.outputs.last_sha }}
+    steps:
+      - name: Sync fork main with upstream
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+        run: |
+          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main >/dev/null; then
+            echo "::warning::Could not sync fork main; the build will still use upstream main directly."
+          fi
+
+      - name: Check upstream source-next revision
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+
+          target_sha="$(gh api "repos/XayahSuSuSu/Android-DataBackup/commits?path=source-next&per_page=1" --jq '.[0].sha')"
+          if [[ -z "$target_sha" || "$target_sha" == "null" ]]; then
+            echo "Could not resolve the latest source-next commit." >&2
+            exit 1
+          fi
+
+          last_sha="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | python3 -c '
+          import json
+          import re
+          import sys
+
+          pages = json.load(sys.stdin)
+          releases = [release for page in pages for release in page]
+          releases = [release for release in releases if release["tag_name"].startswith("next-")]
+          release = max(releases, key=lambda item: item.get("published_at") or item["created_at"], default=None)
+          match = re.search(r"<!-- source-next-sha: ([0-9a-f]{40}) -->", (release or {}).get("body") or "")
+          print(match.group(1) if match else "")
+          ')"
+
+          force_build="${FORCE_BUILD:-false}"
+          if [[ "$force_build" == "true" || "$target_sha" != "$last_sha" ]]; then
+            should_build=true
+          else
+            should_build=false
+          fi
+
+          {
+            echo "should_build=$should_build"
+            echo "target_sha=$target_sha"
+            echo "short_sha=${target_sha:0:7}"
+            echo "last_sha=$last_sha"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync-and-check
+    if: needs.sync-and-check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ABI: ${{ inputs.abi || 'arm64-v8a' }}
+      TARGET_SHA: ${{ needs.sync-and-check.outputs.target_sha }}
+      SHORT_SHA: ${{ needs.sync-and-check.outputs.short_sha }}
+      LAST_SHA: ${{ needs.sync-and-check.outputs.last_sha }}
+    steps:
+      - name: Check out upstream source revision
+        uses: actions/checkout@v4
+        with:
+          repository: XayahSuSuSu/Android-DataBackup
+          ref: ${{ needs.sync-and-check.outputs.target_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.abi == 'all' && 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android' || 'aarch64-linux-android' }}
+
+      - name: Cache Rustic build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source-next/native/src/main/jni/rustic
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Read Android toolchain versions
+        working-directory: source-next
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+
+          with open("gradle/libs.versions.toml", "rb") as catalog_file:
+              versions = tomllib.load(catalog_file)["versions"]
+
+          values = {
+              "COMPILE_SDK": versions["compileSdk"],
+              "NDK_VERSION": versions["ndkVersion"],
+              "CMAKE_VERSION": versions["cmakeVersion"],
+              "VERSION_NAME": versions["versionName"],
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              for key, value in values.items():
+                  env_file.write(f"{key}={value}\n")
+          PY
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          printf 'y\n%.0s' {1..20} | sdkmanager --licenses >/dev/null
+
+          build_tools_version="$(sdkmanager --list --channel=0 | python3 -c '
+          import re
+          import sys
+
+          versions = []
+          for line in sys.stdin:
+              match = re.match(r"\s*build-tools;([0-9]+(?:\.[0-9]+)*)\s*(?:\||$)", line)
+              if match:
+                  versions.append(match.group(1))
+          if not versions:
+              raise SystemExit("No stable Android build-tools package was listed.")
+          print(max(versions, key=lambda value: tuple(map(int, value.split(".")))))
+          ')"
+
+          {
+            echo "BUILD_TOOLS_VERSION=$build_tools_version"
+            echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
+          } >> "$GITHUB_ENV"
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${COMPILE_SDK}" \
+            "build-tools;${build_tools_version}" \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}"
+
+      - name: Build release APK and Zygisk Guard
+        working-directory: source-next
+        env:
+          BUILD_ABI: ${{ inputs.abi || 'arm64-v8a' }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/abi.gradle" <<'GRADLE'
+          def requestedAbi = System.getenv('BUILD_ABI')
+          def supportedAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+
+          gradle.beforeProject { project ->
+              if (project.path == ':native') {
+                  project.plugins.withId('com.android.library') {
+                      def filters = project.extensions.getByName('android').defaultConfig.ndk.abiFilters
+                      filters.clear()
+                      filters.addAll(requestedAbi == 'all' ? supportedAbis : [requestedAbi])
+                  }
+              }
+          }
+          GRADLE
+
+          ./gradlew --no-daemon -I "$RUNNER_TEMP/abi.gradle" \
+            :app:assembleRelease \
+            :app:packageZygiskGuard
+
+      - name: Align and sign release APK
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SIGNING_KEYSTORE_BASE64" || -z "$SIGNING_STORE_PASSWORD" || -z "$SIGNING_KEY_ALIAS" || -z "$SIGNING_KEY_PASSWORD" ]]; then
+            echo "Android signing secrets are not configured." >&2
+            exit 1
+          fi
+
+          release_dir="$RUNNER_TEMP/release"
+          mkdir -p "$release_dir"
+          umask 077
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.p12"
+
+          unsigned_apk="source-next/app/build/outputs/apk/release/app-release-unsigned.apk"
+          guard_zips=(source-next/zygisk-guard/build/databackup-zygisk-guard-*.zip)
+          if [[ ! -f "$unsigned_apk" || ${#guard_zips[@]} -ne 1 || ! -f "${guard_zips[0]}" ]]; then
+            echo "Expected one unsigned APK and one Zygisk Guard archive." >&2
+            exit 1
+          fi
+
+          apk_name="DataBackup-Next-${VERSION_NAME}-${ABI}-${SHORT_SHA}.apk"
+          aligned_apk="$RUNNER_TEMP/aligned.apk"
+          signed_apk="$release_dir/$apk_name"
+          zipalign="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/zipalign"
+          apksigner="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
+
+          "$zipalign" -P 16 -f -v 4 "$unsigned_apk" "$aligned_apk"
+          "$apksigner" sign \
+            --ks "$RUNNER_TEMP/release.p12" \
+            --ks-key-alias "$SIGNING_KEY_ALIAS" \
+            --ks-pass env:SIGNING_STORE_PASSWORD \
+            --key-pass env:SIGNING_KEY_PASSWORD \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$signed_apk" \
+            "$aligned_apk"
+          "$zipalign" -c -P 16 -v 4 "$signed_apk"
+          "$apksigner" verify --verbose --print-certs "$signed_apk"
+
+          guard_name="$(basename "${guard_zips[0]}")"
+          cp "${guard_zips[0]}" "$release_dir/$guard_name"
+          (
+            cd "$release_dir"
+            sha256sum "$apk_name" "$guard_name" > SHA256SUMS.txt
+          )
+
+      - name: Publish GitHub prerelease
+        run: |
+          set -euo pipefail
+          release_dir="$RUNNER_TEMP/release"
+          apk_name="DataBackup-Next-${VERSION_NAME}-${ABI}-${SHORT_SHA}.apk"
+          guard_name="$(basename source-next/zygisk-guard/build/databackup-zygisk-guard-*.zip)"
+          tag="next-$(date -u +%Y%m%d)-${SHORT_SHA}"
+
+          if [[ -n "$LAST_SHA" ]] && git cat-file -e "${LAST_SHA}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$LAST_SHA" "$TARGET_SHA"; then
+            changes="$(git log "${LAST_SHA}..${TARGET_SHA}" --format='- [%h](https://github.com/XayahSuSuSu/Android-DataBackup/commit/%H) %s' -- source-next)"
+          else
+            changes="$(git log "$TARGET_SHA" -n 20 --format='- [%h](https://github.com/XayahSuSuSu/Android-DataBackup/commit/%H) %s' -- source-next)"
+          fi
+
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          {
+            printf 'Built from upstream commit [%s](https://github.com/XayahSuSuSu/Android-DataBackup/commit/%s).\n\n' "$TARGET_SHA" "$TARGET_SHA"
+            printf '### source-next changes\n\n%s\n\n' "${changes:-No source-next commit summary was available.}"
+            printf '### SHA-256\n\n```text\n'
+            cat "$release_dir/SHA256SUMS.txt"
+            printf '```\n\n<!-- source-next-sha: %s -->\n' "$TARGET_SHA"
+          } > "$notes_file"
+
+          assets=("$release_dir/$apk_name" "$release_dir/$guard_name" "$release_dir/SHA256SUMS.txt")
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "DataBackup Next ${VERSION_NAME} (${ABI})" --notes-file "$notes_file" --prerelease
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --title "DataBackup Next ${VERSION_NAME} (${ABI})" \
+              --notes-file "$notes_file" \
+              --prerelease
+          fi
+
+      - name: Retain the five newest next releases
+        run: |
+          set -euo pipefail
+          mapfile -t old_tags < <(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | python3 -c '
+          import json
+          import sys
+
+          pages = json.load(sys.stdin)
+          releases = [release for page in pages for release in page]
+          releases = [release for release in releases if release["tag_name"].startswith("next-")]
+          releases.sort(key=lambda item: item.get("published_at") or item["created_at"], reverse=True)
+          for release in releases[5:]:
+              print(release["tag_name"])
+          ')
+
+          for tag in "${old_tags[@]}"; do
+            [[ -n "$tag" ]] || continue
+            gh release delete "$tag" --yes --cleanup-tag
+          done
