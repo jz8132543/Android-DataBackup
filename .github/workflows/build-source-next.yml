@@ -188,17 +188,38 @@ jobs:
           print(max(versions, key=lambda value: tuple(map(int, value.split(".")))))
           ')"
 
+          platform_available() {
+            sdkmanager --list --channel="$1" | python3 -c '
+          import re
+          import sys
+
+          package = f"platforms;android-{sys.argv[1]}"
+          pattern = re.compile(r"^\s*" + re.escape(package) + r"\s*(?:\||$)")
+          raise SystemExit(0 if any(pattern.match(line) for line in sys.stdin) else 1)
+          ' "$COMPILE_SDK"
+          }
+
+          if platform_available 0; then
+            platform_channel=0
+          elif platform_available 3; then
+            platform_channel=3
+          else
+            echo "Android platform ${COMPILE_SDK} was not found on stable or preview channels." >&2
+            exit 1
+          fi
+
           {
             echo "BUILD_TOOLS_VERSION=$build_tools_version"
             echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
+            echo "ANDROID_PLATFORM_CHANNEL=$platform_channel"
           } >> "$GITHUB_ENV"
           sdkmanager \
             "platform-tools" \
-            "platforms;android-${COMPILE_SDK}" \
             "build-tools;${build_tools_version}" \
             "ndk;${NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
+          sdkmanager --channel="$platform_channel" "platforms;android-${COMPILE_SDK}"
 
       - name: Build release APK and Zygisk Guard
         working-directory: source-next
