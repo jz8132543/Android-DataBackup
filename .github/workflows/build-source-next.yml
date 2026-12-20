@@ -188,38 +188,40 @@ jobs:
           print(max(versions, key=lambda value: tuple(map(int, value.split(".")))))
           ')"
 
-          platform_available() {
-            sdkmanager --list --channel="$1" | python3 -c '
+          platform_info="$(sdkmanager --list --channel=0 | python3 -c '
           import re
           import sys
 
-          package = f"platforms;android-{sys.argv[1]}"
-          pattern = re.compile(r"^\s*" + re.escape(package) + r"\s*(?:\||$)")
-          raise SystemExit(0 if any(pattern.match(line) for line in sys.stdin) else 1)
-          ' "$COMPILE_SDK"
-          }
+          api_level = sys.argv[1]
+          pattern = re.compile(r"^\s*(platforms;android-([0-9]+)(?:\.([0-9]+))?(?:-ext([0-9]+))?)\s*(?:\||$)")
+          platforms = []
+          for line in sys.stdin:
+              match = pattern.match(line)
+              if match and match.group(2) == api_level:
+                  platforms.append((match.group(1), int(match.group(3) or 0), int(match.group(4) or 0)))
+          if not platforms:
+              raise SystemExit(f"No Android platform matching API {api_level} was listed.")
 
-          if platform_available 0; then
-            platform_channel=0
-          elif platform_available 3; then
-            platform_channel=3
-          else
-            echo "Android platform ${COMPILE_SDK} was not found on stable or preview channels." >&2
-            exit 1
-          fi
+          exact = [platform for platform in platforms if platform[1:] == (0, 0)]
+          selected = exact[0] if exact else max(platforms, key=lambda platform: platform[1:])
+          print("\t".join(map(str, selected)))
+          ' "$COMPILE_SDK")"
+          IFS=$'\t' read -r platform_package compile_sdk_minor compile_sdk_extension <<< "$platform_info"
+          printf 'Using %s (compileSdk minor %s, extension %s)\n' "$platform_package" "$compile_sdk_minor" "$compile_sdk_extension"
 
           {
             echo "BUILD_TOOLS_VERSION=$build_tools_version"
             echo "ANDROID_SDK_ROOT=$ANDROID_HOME"
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
-            echo "ANDROID_PLATFORM_CHANNEL=$platform_channel"
+            echo "COMPILE_SDK_MINOR=$compile_sdk_minor"
+            echo "COMPILE_SDK_EXTENSION=$compile_sdk_extension"
           } >> "$GITHUB_ENV"
           sdkmanager \
             "platform-tools" \
             "build-tools;${build_tools_version}" \
             "ndk;${NDK_VERSION}" \
             "cmake;${CMAKE_VERSION}"
-          sdkmanager --channel="$platform_channel" "platforms;android-${COMPILE_SDK}"
+          sdkmanager "$platform_package"
 
       - name: Build release APK and Zygisk Guard
         working-directory: source-next
@@ -230,15 +232,22 @@ jobs:
           cat > "$RUNNER_TEMP/abi.gradle" <<'GRADLE'
           def requestedAbi = System.getenv('BUILD_ABI')
           def supportedAbis = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+          def compileSdkMinor = Integer.parseInt(System.getenv('COMPILE_SDK_MINOR'))
+          def compileSdkExtension = Integer.parseInt(System.getenv('COMPILE_SDK_EXTENSION'))
+          def configureAndroid = { project ->
+              def android = project.extensions.getByName('android')
+              android.compileSdkMinor = compileSdkMinor
+              android.compileSdkExtension = compileSdkExtension
+              if (project.path == ':native') {
+                  def filters = android.defaultConfig.ndk.abiFilters
+                  filters.clear()
+                  filters.addAll(requestedAbi == 'all' ? supportedAbis : [requestedAbi])
+              }
+          }
 
           gradle.beforeProject { project ->
-              if (project.path == ':native') {
-                  project.plugins.withId('com.android.library') {
-                      def filters = project.extensions.getByName('android').defaultConfig.ndk.abiFilters
-                      filters.clear()
-                      filters.addAll(requestedAbi == 'all' ? supportedAbis : [requestedAbi])
-                  }
-              }
+              project.plugins.withId('com.android.application') { configureAndroid(project) }
+              project.plugins.withId('com.android.library') { configureAndroid(project) }
           }
           GRADLE
 
