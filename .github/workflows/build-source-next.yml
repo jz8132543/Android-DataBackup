@@ -35,12 +35,32 @@ jobs:
       short_sha: ${{ steps.check.outputs.short_sha }}
       last_sha: ${{ steps.check.outputs.last_sha }}
     steps:
+      - name: Check out fork main for synchronization
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
       - name: Sync fork main with upstream
-        env:
-          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
         run: |
-          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main >/dev/null; then
-            echo "::warning::Could not sync fork main; the build will still use upstream main directly."
+          set -euo pipefail
+          git remote add upstream https://github.com/XayahSuSuSu/Android-DataBackup.git
+          if ! git fetch --no-tags upstream refs/heads/main:refs/remotes/upstream/main; then
+            echo "::warning::Could not fetch upstream main; the build will still use its source-next commit directly."
+            exit 0
+          fi
+
+          fork_main="$(git rev-parse refs/remotes/origin/main)"
+          upstream_main="$(git rev-parse refs/remotes/upstream/main)"
+          if [[ "$fork_main" == "$upstream_main" ]]; then
+            echo "Fork main already matches upstream main."
+          elif git merge-base --is-ancestor "$fork_main" "$upstream_main"; then
+            if ! git push origin refs/remotes/upstream/main:refs/heads/main; then
+              echo "::warning::Could not fast-forward fork main; the build will still use upstream main directly."
+            fi
+          else
+            echo "::warning::Fork main is not an ancestor of upstream main; refusing to overwrite or force-push it."
           fi
 
       - name: Check upstream source-next revision
